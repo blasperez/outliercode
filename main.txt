@@ -1,0 +1,4 @@
+- 🐛 Arreglar la extensión asistente/
+- ⚙️ Mejorar extenciontoolkit/
+- 🐍 Optimizar outlier_cli/
+- 📄 Ver alguna copia específica de asistentecopia/
