@@ -284,7 +284,15 @@ def _chat_turn(client, history: list, system: str, user_msg: str, with_error: bo
 
 # ── Lectura de archivos ───────────────────────────────────────────────
 
-def send_file(fname: str, content: str, client, history: list, system: str, label: str = "") -> str:
+def send_file(
+    fname: str,
+    content: str,
+    client,
+    history: list,
+    system: str,
+    label: str = "",
+    start_chunk: int = 1,
+) -> tuple[str, bool, int, int]:
     """Manda un archivo al modelo y devuelve la respuesta.
     Si el archivo es grande, lo envía en chunks para evitar 500 por contexto.
     """
@@ -294,13 +302,21 @@ def send_file(fname: str, content: str, client, history: list, system: str, labe
 
     if len(chunks) == 1:
         msg = f"{header}\n\n```{ext}\n{content}\n```"
-        return _chat_turn(client, history, system, msg)
+        resp = _chat_turn(client, history, system, msg)
+        if not resp:
+            return "", False, 0, 1
+        return resp, True, 1, 1
 
     print(dim(f"  [archivo grande detectado: {len(content):,} chars, {len(chunks)} chunks]"))
     last_response = ""
     total = len(chunks)
+    start_chunk = max(1, min(start_chunk, total))
+    if start_chunk > 1:
+        print(dim(f"  [reanudar envío desde chunk {start_chunk}/{total}]"))
+    last_ok = start_chunk - 1
 
-    for idx, (l1, l2, part) in enumerate(chunks, start=1):
+    for idx in range(start_chunk, total + 1):
+        l1, l2, part = chunks[idx - 1]
         is_last = idx == total
         if is_last:
             instr = (
@@ -334,13 +350,14 @@ def send_file(fname: str, content: str, client, history: list, system: str, labe
 
         if err_msg:
             print(red(f"  ❌ No pude completar el chunk {idx}/{total}."))
-            return last_response
+            return last_response, False, last_ok, total
         last_response = response
+        last_ok = idx
 
         if not is_last and SEND_DELAY_SECONDS > 0:
             time.sleep(SEND_DELAY_SECONDS)
 
-    return last_response
+    return last_response, True, last_ok, total
 
 
 def readall_interactive(project_dir: Path, client, history: list, system: str) -> str:
@@ -367,7 +384,7 @@ def readall_interactive(project_dir: Path, client, history: list, system: str) -
         else:
             label = f"📂 Archivo {i+1}/{total}: `{fname}`\nSigue leyendo."
 
-        last_response = send_file(fname, content, client, history, system, label=label)
+        last_response, _, _, _ = send_file(fname, content, client, history, system, label=label)
         if SEND_DELAY_SECONDS > 0:
             time.sleep(SEND_DELAY_SECONDS / 2)
 
@@ -602,6 +619,7 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
 
     history, project_summary = load_history(project_dir)
     last_saved: list[Path]   = []
+    read_resume: dict[str, int] = {}
 
     while True:
         pfiles     = read_project(project_dir)
@@ -672,14 +690,25 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
                             send_name = f"{fname}:{lo}-{hi}"
 
                     print(f"\n{yellow(f'📄 Enviando {fname}...')}")
-                    send_file(
+                    resume_key = send_name
+                    start_chunk = read_resume.get(resume_key, 1)
+                    _, completed, last_ok, total = send_file(
                         send_name,
                         send_content,
                         client,
                         history,
                         SYSTEM,
                         label=f"Lee este archivo y comenta qué hace:\n`{send_name}`",
+                        start_chunk=start_chunk,
                     )
+                    if completed:
+                        read_resume.pop(resume_key, None)
+                    else:
+                        next_chunk = min(last_ok + 1, total)
+                        read_resume[resume_key] = next_chunk
+                        print(yellow(
+                            f"  [pendiente: vuelve a correr /read {send_name} y continuará en chunk {next_chunk}/{total}]"
+                        ))
                     save_history(project_dir, history, project_summary)
                     # /read es solo diagnóstico: no escribir archivos automáticamente.
 
@@ -701,6 +730,7 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
                 project_dir = project_dir.parent if rest == ".." else project_dir / rest
                 project_dir.mkdir(parents=True, exist_ok=True)
                 history, project_summary = load_history(project_dir)
+                read_resume.clear()
                 client.new_conv()
                 turns = len(history) // 2
                 msg   = f"{turns} turnos previos" if turns else "proyecto nuevo"
@@ -713,6 +743,7 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
             elif cmd == "/reset":
                 history.clear()
                 project_summary = ""
+                read_resume.clear()
                 save_history(project_dir, [], "")
                 client.new_conv()
                 print(dim("  [historial limpiado]\n"))
@@ -775,8 +806,14 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
             names = ", ".join(requested.keys())
             print(yellow(f"  📤 Auto-enviando: {names}\n"))
             for fname, fcontent in requested.items():
-                resp2 = send_file(fname, fcontent, client, history, SYSTEM,
-                                   label=f"Aquí está `{fname}` que pediste:")
+                resp2, _, _, _ = send_file(
+                    fname,
+                    fcontent,
+                    client,
+                    history,
+                    SYSTEM,
+                    label=f"Aquí está `{fname}` que pediste:",
+                )
                 save_history(project_dir, history, project_summary)
                 auto_new = extract_files(resp2, target_filename=fname)
                 if auto_new:
