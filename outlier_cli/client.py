@@ -156,10 +156,17 @@ class OutlierClient:
                 raise RuntimeError("Error 403: JWT expirado. Corre: outlier auth")
             if r.status_code in (429, 500, 502, 503, 504):
                 last_err = RuntimeError(f"Error {r.status_code}: {r.text[:300]}")
+                retry_after = 0.0
+                if r.status_code == 429:
+                    try:
+                        retry_after = float(r.headers.get("Retry-After", "0") or "0")
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
                 r.close()
                 if attempt >= MAX_RETRIES - 1:
                     break
-                time.sleep(min(2.0 * (2 ** attempt), 8.0))
+                wait_s = max(retry_after, min(2.0 * (2 ** attempt), 12.0))
+                time.sleep(wait_s)
                 continue
             if not r.ok:
                 raise RuntimeError(f"Error {r.status_code}: {r.text[:300]}")

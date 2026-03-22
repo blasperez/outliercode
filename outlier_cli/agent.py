@@ -74,13 +74,25 @@ def _collect_names(response: str) -> dict[int, str]:
     return names
 
 
-def extract_files(response: str) -> list[dict]:
-    files   = []
-    seen    = {}
+def _clean_target_filename(name: str) -> str:
+    if not name:
+        return ""
+    clean = name.strip().strip("`").strip()
+    clean = clean.replace("\\", "/")
+    if not clean or "\n" in clean or clean.startswith(("http://", "https://", "www.")):
+        return ""
+    return clean
+
+
+def extract_files(response: str, target_filename: str = "") -> list[dict]:
+    files = []
+    seen = {}
     unnamed = {}
 
     name_positions = _collect_names(response)
+    target = _clean_target_filename(target_filename)
 
+    parsed = []
     for block in re.finditer(r'```(\w*)\n(.*?)```', response, re.DOTALL):
         lang    = block.group(1).lower().strip()
         content = block.group(2)
@@ -113,7 +125,23 @@ def extract_files(response: str) -> list[dict]:
                     content  = content.replace(line, "", 1).lstrip("\n")
                     break
 
-        # 3. Nombre por defecto según lenguaje
+        parsed.append({"filename": filename, "lang": lang, "content": content})
+
+    if not parsed:
+        return []
+
+    # Si el modelo no puso nombre, priorizar el archivo objetivo de edición.
+    if target and all(p["filename"] != target for p in parsed):
+        unnamed_idxs = [i for i, p in enumerate(parsed) if not p["filename"]]
+        if unnamed_idxs:
+            parsed[unnamed_idxs[0]]["filename"] = target
+
+    for item in parsed:
+        filename = item["filename"]
+        lang = item["lang"]
+        content = item["content"]
+
+        # Nombre por defecto según lenguaje
         if not filename:
             ext = EXT_MAP.get(lang, lang or "txt")
             if ext == "Dockerfile":
@@ -168,8 +196,8 @@ def print_tree(saved: list[Path], base_dir: Path = None):
     print()
 
 
-def auto_save(response: str, output_dir: Path = None, confirm: bool = False) -> list[Path]:
-    files = extract_files(response)
+def auto_save(response: str, output_dir: Path = None, confirm: bool = False, target_filename: str = "") -> list[Path]:
+    files = extract_files(response, target_filename=target_filename)
     if not files:
         return []
     output_dir = output_dir or Path.cwd()

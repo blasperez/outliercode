@@ -1,6 +1,7 @@
 """Comandos del CLI con soporte de creación automática de archivos."""
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -8,6 +9,27 @@ from .client import OutlierClient, CONFIG_PATH, DEFAULT_MODEL
 from .agent  import auto_save, extract_files, bold, cyan, green, dim, yellow, IS_TTY
 
 def red(t): return f"\033[31m{t}\033[0m" if IS_TTY else t
+
+
+def _infer_target_filename(text: str) -> str:
+    if not text:
+        return ""
+    candidates = []
+    for m in re.finditer(r'`([^`\n]+\.[A-Za-z0-9_]+)`', text):
+        candidates.append(m.group(1).strip())
+    for m in re.finditer(r'\b([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]{1,8})\b', text):
+        candidates.append(m.group(1).strip())
+    for cand in reversed(candidates):
+        low = cand.lower()
+        if low.startswith(("http://", "https://", "www.")):
+            continue
+        if "/" in cand or "\\" in cand or "_" in cand:
+            return cand.replace("\\", "/")
+    for cand in reversed(candidates):
+        low = cand.lower()
+        if not low.startswith(("http://", "https://", "www.")):
+            return cand.replace("\\", "/")
+    return ""
 
 
 # ── auth ──────────────────────────────────────────────────────────────
@@ -187,9 +209,10 @@ def cmd_chat(client: OutlierClient, args):
 
         # Auto-detectar y guardar archivos
         if not no_save:
-            files = extract_files(last_response)
+            target = _infer_target_filename(user_input)
+            files = extract_files(last_response, target_filename=target)
             if files:
-                auto_save(last_response, output_dir=output_dir, confirm=False)
+                auto_save(last_response, output_dir=output_dir, confirm=False, target_filename=target)
 
 
 # ── ask ───────────────────────────────────────────────────────────────
@@ -231,9 +254,10 @@ def cmd_ask(client: OutlierClient, args):
         if IS_TTY:
             print(green(f"\n✅ Guardado en {save_path}"), file=sys.stderr)
     elif not no_save:
-        files = extract_files(response)
+        target = _infer_target_filename(prompt)
+        files = extract_files(response, target_filename=target)
         if files:
-            auto_save(response, output_dir=out_dir, confirm=False)
+            auto_save(response, output_dir=out_dir, confirm=False, target_filename=target)
 
 
 # ── review ────────────────────────────────────────────────────────────
@@ -267,9 +291,11 @@ def cmd_review(client: OutlierClient, args):
         if IS_TTY:
             print(green(f"\n✅ Guardado en {save_path}"), file=sys.stderr)
     else:
-        files = extract_files(response)
+        target_path = str(Path(args.file)).replace("\\", "/")
+        target = Path(target_path).name if Path(target_path).is_absolute() else target_path
+        files = extract_files(response, target_filename=target)
         if files:
-            auto_save(response, output_dir=out_dir, confirm=False)
+            auto_save(response, output_dir=out_dir, confirm=False, target_filename=target)
 
 
 # ── save ──────────────────────────────────────────────────────────────

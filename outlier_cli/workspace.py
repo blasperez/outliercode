@@ -31,9 +31,13 @@ MAX_CONTEXT_CHARS     = int(os.environ.get("OUTLIER_CONTEXT_CHARS", "12000"))
 MAX_FILE_LIST_ITEMS   = int(os.environ.get("OUTLIER_MAX_FILE_LIST_ITEMS", "180"))
 MAX_FILE_LIST_CHARS   = int(os.environ.get("OUTLIER_MAX_FILE_LIST_CHARS", "4500"))
 MAX_EMBED_FILE_CHARS  = int(os.environ.get("OUTLIER_MAX_EMBED_FILE_CHARS", "4500"))
-READ_CHUNK_CHARS      = int(os.environ.get("OUTLIER_READ_CHUNK_CHARS", "4200"))
+READ_CHUNK_CHARS      = int(os.environ.get("OUTLIER_READ_CHUNK_CHARS", "8000"))
 READ_CHUNK_OVERLAP    = int(os.environ.get("OUTLIER_READ_CHUNK_OVERLAP", "350"))
-SEND_DELAY_SECONDS    = float(os.environ.get("OUTLIER_SEND_DELAY_SECONDS", "0.35"))
+SEND_DELAY_SECONDS    = float(os.environ.get("OUTLIER_SEND_DELAY_SECONDS", "1.0"))
+CHUNK_MAX_RETRIES     = int(os.environ.get("OUTLIER_CHUNK_MAX_RETRIES", "8"))
+CHUNK_RETRY_BASE_SEC  = float(os.environ.get("OUTLIER_CHUNK_RETRY_BASE_SEC", "2.0"))
+CHUNK_RETRY_429_SEC   = float(os.environ.get("OUTLIER_CHUNK_RETRY_429_SEC", "8.0"))
+CHUNK_RETRY_MAX_WAIT  = float(os.environ.get("OUTLIER_CHUNK_RETRY_MAX_WAIT", "90.0"))
 
 OUTLIER_MODELS = [
     # Anthropic
@@ -255,7 +259,7 @@ def _chunk_content(content: str, chunk_chars: int = READ_CHUNK_CHARS,
     return chunks
 
 
-def _chat_turn(client, history: list, system: str, user_msg: str) -> str:
+def _chat_turn(client, history: list, system: str, user_msg: str, with_error: bool = False):
     safe_budget = max(2000, MAX_PROMPT_CHARS - len(system) - 300)
     if len(user_msg) > safe_budget:
         print(dim(f"  [contexto recortado a {safe_budget:,} chars para evitar error 500]"))
@@ -271,11 +275,11 @@ def _chat_turn(client, history: list, system: str, user_msg: str) -> str:
     except Exception as e:
         print(f"\n{red(f'❌ {e}')}")
         history.pop()
-        return ""
+        return ("", str(e)) if with_error else ""
     print("\n")
     response = "".join(chunks)
     history.append({"role": "assistant", "content": response})
-    return response
+    return (response, "") if with_error else response
 
 
 # ── Lectura de archivos ───────────────────────────────────────────────
@@ -312,8 +316,24 @@ def send_file(fname: str, content: str, client, history: list, system: str, labe
             )
 
         msg = f"{instr}\n\n```{ext}\n{part}\n```"
-        response = _chat_turn(client, history, system, msg)
-        if not response:
+        response = ""
+        err_msg = ""
+        for attempt in range(1, CHUNK_MAX_RETRIES + 1):
+            response, err_msg = _chat_turn(client, history, system, msg, with_error=True)
+            if err_msg == "":
+                break
+
+            is_429 = "429" in err_msg
+            base = CHUNK_RETRY_429_SEC if is_429 else CHUNK_RETRY_BASE_SEC
+            wait_s = min(CHUNK_RETRY_MAX_WAIT, base * attempt)
+            print(dim(
+                f"  [reintentando chunk {idx}/{total} en {wait_s:.1f}s "
+                f"(intento {attempt}/{CHUNK_MAX_RETRIES}, sin reiniciar desde 1)]"
+            ))
+            time.sleep(wait_s)
+
+        if err_msg:
+            print(red(f"  ❌ No pude completar el chunk {idx}/{total}."))
             return last_response
         last_response = response
 
@@ -652,7 +672,7 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
                             send_name = f"{fname}:{lo}-{hi}"
 
                     print(f"\n{yellow(f'📄 Enviando {fname}...')}")
-                    resp = send_file(
+                    send_file(
                         send_name,
                         send_content,
                         client,
@@ -661,11 +681,7 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
                         label=f"Lee este archivo y comenta qué hace:\n`{send_name}`",
                     )
                     save_history(project_dir, history, project_summary)
-                    new_files = extract_files(resp)
-                    if new_files:
-                        saved = save_files(new_files, base_dir=project_dir)
-                        last_saved = saved
-                        print_tree(saved, base_dir=project_dir)
+                    # /read es solo diagnóstico: no escribir archivos automáticamente.
 
             elif cmd == "/model":
                 new_model = select_model_interactive(client.model)
@@ -746,7 +762,8 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
         if ops: print()
 
         # Guardar archivos generados
-        new_files = extract_files(response)
+        preferred_target = matches[0][0] if len(matches) == 1 else ""
+        new_files = extract_files(response, target_filename=preferred_target)
         if new_files:
             saved = save_files(new_files, base_dir=project_dir)
             last_saved = saved
@@ -761,7 +778,7 @@ def run_workspace(client, project_dir: Path, yolo: bool = False):
                 resp2 = send_file(fname, fcontent, client, history, SYSTEM,
                                    label=f"Aquí está `{fname}` que pediste:")
                 save_history(project_dir, history, project_summary)
-                auto_new = extract_files(resp2)
+                auto_new = extract_files(resp2, target_filename=fname)
                 if auto_new:
                     saved2 = save_files(auto_new, base_dir=project_dir)
                     last_saved = saved2
